@@ -1,0 +1,737 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { 
+  LayoutDashboard, PenTool, Image as ImageIcon, Settings, 
+  Download, Copy, RefreshCw, Trash2, Moon, Sun, 
+  FileText, CheckCircle, AlertTriangle, ChevronRight, 
+  Menu, X, Play, Loader2, ArrowUp, ArrowDown, Type
+} from 'lucide-react';
+
+// --- API CONFIGURATION ---
+const apiKey = ""; // Disuntikkan oleh environment
+const TEXT_MODEL_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+const IMAGE_MODEL_URL = `https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key=${apiKey}`;
+
+// --- HELPER FUNCTIONS ---
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+const fetchWithRetry = async (url, options, maxRetries = 5) => {
+  let delay = 1000;
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      return await response.json();
+    } catch (e) {
+      if (i === maxRetries - 1) throw e;
+      await sleep(delay);
+      delay *= 2;
+    }
+  }
+};
+
+const generateId = () => Math.random().toString(36).substr(2, 9);
+
+// --- MAIN APPLICATION COMPONENT ---
+export default function App() {
+  // State: UI & Layout
+  const [darkMode, setDarkMode] = useState(false);
+  const [activeTab, setActiveTab] = useState('dashboard');
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+
+  // State: Dashboard Stats
+  const [stats, setStats] = useState({ articles: 0, images: 0, words: 0 });
+  const [gallery, setGallery] = useState([]);
+
+  // State: Generator Form
+  const [formData, setFormData] = useState({
+    title: '', prompt: '', language: 'Indonesian', length: 'Sedang', style: 'Blog'
+  });
+
+  // State: Generation & Article Data
+  const [isGeneratingText, setIsGeneratingText] = useState(false);
+  const [generationStep, setGenerationStep] = useState('');
+  const [articleData, setArticleData] = useState(null); // { seo: {}, blocks: [] }
+  const [imageQueue, setImageQueue] = useState({}); // { id: { status, base64, prompt, alt, name } }
+
+  // Toggle Theme
+  useEffect(() => {
+    if (darkMode) document.documentElement.classList.add('dark');
+    else document.documentElement.classList.remove('dark');
+  }, [darkMode]);
+
+  // --- CORE GENERATION LOGIC ---
+
+  const handleGenerate = async () => {
+    if (!formData.prompt) return alert("Prompt artikel wajib diisi!");
+    
+    setIsGeneratingText(true);
+    setArticleData(null);
+    setImageQueue({});
+    setActiveTab('editor');
+
+    try {
+      setGenerationStep('Menganalisis prompt dan merancang struktur...');
+      
+      const systemPrompt = `You are "DenyVerse AI", an elite SEO copywriter and article architect.
+Your task is to write an article in ${formData.language} based on the user's prompt.
+Length constraint: ${formData.length} (Pendek=~300 words, Sedang=~600 words, Panjang=~1000 words, Sangat Panjang=~1500+ words).
+Writing Style: ${formData.style}.
+
+CRITICAL INSTRUCTION: You MUST format your entire response as a valid, parsable JSON object. DO NOT wrap in markdown \`\`\`json blocks, just raw JSON.
+
+Structure requirements:
+1. Include H1, H2, H3, paragraphs, and list items if needed.
+2. Generate a Conclusion and FAQ section.
+3. Generate complete SEO metadata.
+4. IMAGE PLACEMENT: You MUST insert image placeholders at natural breaks in the article where visual context is needed.
+   - For Short: 1-2 images. Medium: 2-3 images. Long: 4-6 images.
+   - For every image, generate a highly detailed, descriptive image prompt (IN ENGLISH) that an AI Image Generator can use to create a relevant image for that specific paragraph.
+
+JSON SCHEMA REQUIREMENT:
+{
+  "seo": { "slug": "url-friendly-slug", "metaTitle": "SEO Title", "metaDescription": "...", "focusKeyword": "..." },
+  "blocks": [
+    { "id": "id1", "type": "h1", "content": "Article Title" },
+    { "id": "id2", "type": "p", "content": "First paragraph..." },
+    { "id": "img1", "type": "image", "imagePrompt": "Detailed English prompt for AI, highly detailed, 8k, photorealistic...", "altText": "SEO alt text in local language", "seoName": "seo-friendly-filename" },
+    { "id": "id3", "type": "h2", "content": "Next Heading" }
+    // ... continue for rest of article including faq and conclusion
+  ]
+}`;
+
+      const userPrompt = `Title (optional): ${formData.title}\nTopic: ${formData.prompt}`;
+
+      const textPayload = {
+        contents: [{ parts: [{ text: userPrompt }] }],
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        generationConfig: { responseMimeType: "application/json" }
+      };
+
+      setGenerationStep('Menulis artikel & merencanakan posisi gambar...');
+      const textResult = await fetchWithRetry(TEXT_MODEL_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(textPayload)
+      });
+
+      const jsonString = textResult.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!jsonString) throw new Error("Gagal mendapatkan respons teks dari AI.");
+
+      const parsedData = JSON.parse(jsonString);
+      
+      // Calculate words
+      const textBlocks = parsedData.blocks.filter(b => b.type !== 'image').map(b => b.content).join(" ");
+      const wordCount = textBlocks.split(/\s+/).length;
+
+      // Update Stats
+      setStats(prev => ({ ...prev, articles: prev.articles + 1, words: prev.words + wordCount }));
+      setArticleData(parsedData);
+      
+      // Extract Images and Start Async Generation
+      const imgBlocks = parsedData.blocks.filter(b => b.type === 'image');
+      const initialQueue = {};
+      imgBlocks.forEach(img => {
+        initialQueue[img.id] = { 
+          status: 'pending', 
+          prompt: img.imagePrompt, 
+          alt: img.altText, 
+          name: img.seoName,
+          base64: null 
+        };
+      });
+      setImageQueue(initialQueue);
+      
+      setIsGeneratingText(false);
+      
+      // Trigger image generation asynchronously
+      generateImagesAsync(imgBlocks);
+
+    } catch (error) {
+      console.error(error);
+      setGenerationStep(`Error: ${error.message}`);
+      setTimeout(() => setIsGeneratingText(false), 3000);
+    }
+  };
+
+  const generateImagesAsync = async (imageBlocks) => {
+    for (const block of imageBlocks) {
+      setImageQueue(prev => ({ ...prev, [block.id]: { ...prev[block.id], status: 'generating' } }));
+      
+      try {
+        const payload = {
+          instances: { prompt: block.imagePrompt },
+          parameters: { sampleCount: 1 }
+        };
+
+        const result = await fetchWithRetry(IMAGE_MODEL_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        const base64 = result.predictions?.[0]?.bytesBase64Encoded;
+        if (!base64) throw new Error("Gagal mendapatkan gambar");
+
+        const dataUrl = `data:image/png;base64,${base64}`;
+
+        setImageQueue(prev => ({ 
+          ...prev, 
+          [block.id]: { ...prev[block.id], status: 'success', base64: dataUrl } 
+        }));
+
+        // Add to gallery
+        setGallery(prev => [{
+          id: block.id,
+          url: dataUrl,
+          prompt: block.imagePrompt,
+          date: new Date().toLocaleString()
+        }, ...prev]);
+        setStats(prev => ({ ...prev, images: prev.images + 1 }));
+
+      } catch (error) {
+        console.error(`Gagal generate gambar ${block.id}:`, error);
+        setImageQueue(prev => ({ ...prev, [block.id]: { ...prev[block.id], status: 'error' } }));
+      }
+    }
+  };
+
+  const retryImage = (id, prompt) => {
+    generateImagesAsync([{ id, imagePrompt: prompt }]);
+  };
+
+  // --- EDITOR FUNCTIONS ---
+
+  const updateBlockContent = (id, newContent) => {
+    setArticleData(prev => ({
+      ...prev,
+      blocks: prev.blocks.map(b => b.id === id ? { ...b, content: newContent } : b)
+    }));
+  };
+
+  const moveBlock = (index, direction) => {
+    if ((direction === -1 && index === 0) || (direction === 1 && index === articleData.blocks.length - 1)) return;
+    const newBlocks = [...articleData.blocks];
+    const temp = newBlocks[index];
+    newBlocks[index] = newBlocks[index + direction];
+    newBlocks[index + direction] = temp;
+    setArticleData({ ...articleData, blocks: newBlocks });
+  };
+
+  const removeBlock = (index) => {
+    const newBlocks = [...articleData.blocks];
+    newBlocks.splice(index, 1);
+    setArticleData({ ...articleData, blocks: newBlocks });
+  };
+
+  // --- EXPORT & COPY FUNCTIONS ---
+
+  const getArticleHTML = () => {
+    if (!articleData) return '';
+    let html = `<!DOCTYPE html><html><head><title>${articleData.seo.metaTitle}</title><meta name="description" content="${articleData.seo.metaDescription}"></head><body>\n`;
+    
+    articleData.blocks.forEach(block => {
+      if (block.type.startsWith('h')) {
+        html += `<${block.type}>${block.content}</${block.type}>\n`;
+      } else if (block.type === 'p') {
+        html += `<p>${block.content}</p>\n`;
+      } else if (block.type === 'li') {
+        html += `<li>${block.content}</li>\n`; // Simplified list handling
+      } else if (block.type === 'image') {
+        const imgState = imageQueue[block.id];
+        if (imgState && imgState.status === 'success') {
+          html += `<img src="${imgState.base64}" alt="${imgState.alt}" />\n`;
+        } else {
+          html += `<p><em>[Gambar Sedang Diproses: ${imgState?.alt}]</em></p>\n`;
+        }
+      }
+    });
+    html += `</body></html>`;
+    return html;
+  };
+
+  const getArticleMarkdown = () => {
+     if (!articleData) return '';
+     let md = `---\ntitle: ${articleData.seo.metaTitle}\ndescription: ${articleData.seo.metaDescription}\n---\n\n`;
+     
+     articleData.blocks.forEach(block => {
+       if (block.type === 'h1') md += `# ${block.content}\n\n`;
+       else if (block.type === 'h2') md += `## ${block.content}\n\n`;
+       else if (block.type === 'h3') md += `### ${block.content}\n\n`;
+       else if (block.type === 'p') md += `${block.content}\n\n`;
+       else if (block.type === 'li') md += `- ${block.content}\n`;
+       else if (block.type === 'image') {
+         const imgState = imageQueue[block.id];
+         if (imgState && imgState.status === 'success') {
+           md += `![${imgState.alt}](${imgState.base64})\n\n`;
+         } else {
+           md += `*[IMAGE: ${imgState?.alt}]*\n\n`;
+         }
+       }
+     });
+     return md;
+  };
+
+  const handleCopy = (type) => {
+    let content = '';
+    if (type === 'html') content = getArticleHTML();
+    if (type === 'markdown') content = getArticleMarkdown();
+    if (type === 'text') content = getArticleMarkdown().replace(/(!\[.*?\]\(.*?\)|<[^>]*>?)/gm, ''); // Basic strip
+
+    document.execCommand('copy');
+    // Using a hack for iframe clipboard
+    const textArea = document.createElement("textarea");
+    textArea.value = content;
+    document.body.appendChild(textArea);
+    textArea.focus();
+    textArea.select();
+    try {
+      document.execCommand('copy');
+      alert(`Berhasil disalin ke clipboard! (${type})`);
+    } catch (err) {
+      console.error('Unable to copy', err);
+    }
+    document.body.removeChild(textArea);
+  };
+
+  const handleDownload = (type) => {
+    let content = '';
+    let mime = '';
+    let filename = `${articleData?.seo?.slug || 'article'}`;
+
+    if (type === 'html') { content = getArticleHTML(); mime = 'text/html'; filename += '.html'; }
+    if (type === 'markdown') { content = getArticleMarkdown(); mime = 'text/markdown'; filename += '.md'; }
+    if (type === 'text') { content = getArticleMarkdown().replace(/(!\[.*?\]\(.*?\)|<[^>]*>?)/gm, ''); mime = 'text/plain'; filename += '.txt'; }
+
+    if (content) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  // --- RENDERERS ---
+
+  const renderSidebar = () => (
+    <aside className={`fixed inset-y-0 left-0 z-50 w-64 bg-white dark:bg-gray-900 border-r border-gray-200 dark:border-gray-800 transition-transform transform ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'} md:translate-x-0 md:relative md:flex flex-col h-screen`}>
+      <div className="p-6 flex items-center justify-between border-b border-gray-200 dark:border-gray-800">
+        <div className="flex items-center gap-2">
+          <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center shadow-[0_0_15px_rgba(59,130,246,0.5)]">
+            <Type className="text-white w-5 h-5" />
+          </div>
+          <span className="font-bold text-xl dark:text-white tracking-tight">DenyVerse AI</span>
+        </div>
+        <button onClick={() => setIsSidebarOpen(false)} className="md:hidden text-gray-500 hover:text-gray-900 dark:hover:text-white">
+          <X size={24} />
+        </button>
+      </div>
+
+      <nav className="flex-1 p-4 space-y-2 overflow-y-auto">
+        {[
+          { id: 'dashboard', icon: LayoutDashboard, label: 'Dashboard' },
+          { id: 'generator', icon: PenTool, label: 'AI Generator' },
+          { id: 'editor', icon: FileText, label: 'Editor Artikel' },
+          { id: 'gallery', icon: ImageIcon, label: 'Image Manager' },
+        ].map(item => (
+          <button
+            key={item.id}
+            onClick={() => { setActiveTab(item.id); setIsSidebarOpen(false); }}
+            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all ${
+              activeTab === item.id 
+                ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 font-semibold' 
+                : 'text-gray-600 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-800/50'
+            }`}
+          >
+            <item.icon size={20} />
+            {item.label}
+          </button>
+        ))}
+      </nav>
+
+      <div className="p-4 border-t border-gray-200 dark:border-gray-800">
+        <button onClick={() => setDarkMode(!darkMode)} className="w-full flex items-center justify-center gap-2 px-4 py-2 rounded-lg border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors">
+          {darkMode ? <Sun size={18} /> : <Moon size={18} />}
+          {darkMode ? 'Light Mode' : 'Dark Mode'}
+        </button>
+      </div>
+    </aside>
+  );
+
+  const renderDashboard = () => (
+    <div className="space-y-6 animate-fade-in">
+      <h1 className="text-3xl font-bold text-gray-900 dark:text-white">Dashboard Overview</h1>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        {[
+          { label: 'Total Artikel', value: stats.articles, icon: FileText, color: 'text-blue-500', bg: 'bg-blue-100 dark:bg-blue-900/20' },
+          { label: 'Gambar Dihasilkan', value: stats.images, icon: ImageIcon, color: 'text-purple-500', bg: 'bg-purple-100 dark:bg-purple-900/20' },
+          { label: 'Total Kata Ditulis', value: stats.words, icon: Type, color: 'text-green-500', bg: 'bg-green-100 dark:bg-green-900/20' },
+        ].map((stat, i) => (
+          <div key={i} className="bg-white dark:bg-gray-800 p-6 rounded-2xl border border-gray-100 dark:border-gray-700 shadow-sm flex items-center gap-4 transition-transform hover:-translate-y-1">
+            <div className={`p-4 rounded-xl ${stat.bg}`}>
+              <stat.icon className={`w-8 h-8 ${stat.color}`} />
+            </div>
+            <div>
+              <p className="text-sm text-gray-500 dark:text-gray-400 font-medium">{stat.label}</p>
+              <h3 className="text-2xl font-bold text-gray-900 dark:text-white">{stat.value.toLocaleString()}</h3>
+            </div>
+          </div>
+        ))}
+      </div>
+      
+      <div className="bg-white dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 p-6 mt-8">
+         <h2 className="text-xl font-bold text-gray-900 dark:text-white mb-4">Aktivitas Terbaru</h2>
+         {gallery.length > 0 ? (
+           <div className="space-y-4">
+             {gallery.slice(0, 3).map((img, i) => (
+                <div key={i} className="flex items-center gap-4 p-3 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                  <img src={img.url} alt="thumbnail" className="w-16 h-16 rounded-md object-cover" />
+                  <div className="flex-1">
+                    <p className="text-sm font-medium text-gray-900 dark:text-white line-clamp-1">{img.prompt}</p>
+                    <p className="text-xs text-gray-500">{img.date}</p>
+                  </div>
+                </div>
+             ))}
+           </div>
+         ) : (
+           <p className="text-gray-500 dark:text-gray-400">Belum ada aktivitas. Mulai buat artikel!</p>
+         )}
+      </div>
+    </div>
+  );
+
+  const renderGenerator = () => (
+    <div className="max-w-3xl mx-auto space-y-8 animate-fade-in">
+      <div>
+        <h1 className="text-3xl font-bold text-gray-900 dark:text-white mb-2">AI Article & Image Generator</h1>
+        <p className="text-gray-500 dark:text-gray-400">Buat artikel SEO lengkap beserta gambar ilustrasi dalam sekali klik.</p>
+      </div>
+
+      <div className="bg-white dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 p-6 space-y-6 shadow-sm">
+        <div className="space-y-2">
+          <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Judul Artikel (Opsional)</label>
+          <input 
+            type="text" 
+            value={formData.title}
+            onChange={(e) => setFormData({...formData, title: e.target.value})}
+            placeholder="Biarkan kosong agar AI yang menentukan"
+            className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none transition-all"
+          />
+        </div>
+
+        <div className="space-y-2">
+          <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Prompt / Topik Bahasan <span className="text-red-500">*</span></label>
+          <textarea 
+            value={formData.prompt}
+            onChange={(e) => setFormData({...formData, prompt: e.target.value})}
+            rows={4}
+            placeholder="Contoh: Tulis artikel tentang keindahan Candi Borobudur saat matahari terbit beserta sejarah singkatnya..."
+            className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none transition-all resize-none"
+          />
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="space-y-2">
+            <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Bahasa</label>
+            <select value={formData.language} onChange={(e) => setFormData({...formData, language: e.target.value})} className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none">
+              <option>Indonesian</option><option>English</option>
+            </select>
+          </div>
+          <div className="space-y-2">
+            <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Panjang Artikel</label>
+            <select value={formData.length} onChange={(e) => setFormData({...formData, length: e.target.value})} className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none">
+              <option>Pendek</option><option>Sedang</option><option>Panjang</option><option>Sangat Panjang</option>
+            </select>
+          </div>
+          <div className="space-y-2">
+            <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Gaya Penulisan</label>
+            <select value={formData.style} onChange={(e) => setFormData({...formData, style: e.target.value})} className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none">
+              <option>Blog</option><option>SEO</option><option>Formal</option><option>Santai</option><option>Edukasi</option><option>Berita</option><option>Storytelling</option>
+            </select>
+          </div>
+        </div>
+
+        <button 
+          onClick={handleGenerate}
+          disabled={isGeneratingText}
+          className="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-lg flex items-center justify-center gap-2 transition-all shadow-[0_0_20px_rgba(59,130,246,0.4)] disabled:opacity-70 disabled:cursor-not-allowed"
+        >
+          {isGeneratingText ? (
+             <><Loader2 className="animate-spin" /> {generationStep}</>
+          ) : (
+             <><Play fill="currentColor" size={20} /> Generate Auto Article + Images</>
+          )}
+        </button>
+      </div>
+    </div>
+  );
+
+  const renderEditor = () => {
+    if (isGeneratingText) return (
+      <div className="flex flex-col items-center justify-center h-full space-y-6 text-gray-500 dark:text-gray-400">
+        <Loader2 size={48} className="animate-spin text-blue-500" />
+        <p className="text-xl font-medium animate-pulse">{generationStep}</p>
+        
+        {/* Skeleton Layout */}
+        <div className="w-full max-w-3xl space-y-4 opacity-50">
+          <div className="h-10 bg-gray-200 dark:bg-gray-700 rounded-lg w-3/4"></div>
+          <div className="h-4 bg-gray-200 dark:bg-gray-700 rounded w-full"></div>
+          <div className="h-4 bg-gray-200 dark:bg-gray-700 rounded w-5/6"></div>
+          <div className="h-48 bg-gray-200 dark:bg-gray-700 rounded-xl w-full flex items-center justify-center">
+            <ImageIcon className="text-gray-400" size={32} />
+          </div>
+        </div>
+      </div>
+    );
+
+    if (!articleData) return (
+      <div className="flex flex-col items-center justify-center h-full text-gray-500 dark:text-gray-400">
+        <FileText size={64} className="mb-4 opacity-20" />
+        <p>Belum ada artikel. Silakan generate terlebih dahulu.</p>
+        <button onClick={() => setActiveTab('generator')} className="mt-4 text-blue-500 hover:underline">Ke Halaman Generator</button>
+      </div>
+    );
+
+    return (
+      <div className="flex flex-col md:flex-row gap-6 h-full animate-fade-in relative">
+        {/* Main Editor Canvas */}
+        <div className="flex-1 bg-white dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 overflow-hidden flex flex-col shadow-sm">
+          <div className="p-4 border-b border-gray-200 dark:border-gray-800 flex justify-between items-center bg-gray-50 dark:bg-gray-800/50">
+            <h2 className="font-bold text-gray-800 dark:text-gray-200 flex items-center gap-2">
+               <PenTool size={18}/> Live Editor
+            </h2>
+          </div>
+          
+          <div className="p-8 overflow-y-auto flex-1 space-y-6 font-sans">
+             {articleData.blocks.map((block, index) => {
+               // Render Text Blocks
+               if (block.type !== 'image') {
+                 let Tag = block.type;
+                 if (Tag === 'p') Tag = 'p';
+                 let styleClass = "";
+                 
+                 if (Tag === 'h1') styleClass = "text-3xl font-bold text-gray-900 dark:text-white leading-tight";
+                 else if (Tag === 'h2') styleClass = "text-2xl font-bold text-gray-800 dark:text-gray-100 mt-6";
+                 else if (Tag === 'h3') styleClass = "text-xl font-semibold text-gray-800 dark:text-gray-200 mt-4";
+                 else styleClass = "text-gray-700 dark:text-gray-300 leading-relaxed text-lg";
+
+                 return (
+                   <div key={block.id} className="group relative">
+                     <textarea
+                       value={block.content}
+                       onChange={(e) => updateBlockContent(block.id, e.target.value)}
+                       className={`w-full bg-transparent outline-none resize-none overflow-hidden hover:bg-gray-50 dark:hover:bg-gray-800/50 rounded-lg p-2 -mx-2 transition-colors focus:ring-1 focus:ring-blue-500 ${styleClass}`}
+                       rows={block.content.split('\n').length || 1}
+                       onInput={(e) => {
+                         e.target.style.height = 'auto';
+                         e.target.style.height = e.target.scrollHeight + 'px';
+                       }}
+                     />
+                     <div className="absolute -left-12 top-2 opacity-0 group-hover:opacity-100 flex flex-col gap-1 transition-opacity">
+                        <button onClick={() => moveBlock(index, -1)} className="p-1 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 rounded text-gray-600 dark:text-gray-300"><ArrowUp size={14}/></button>
+                        <button onClick={() => moveBlock(index, 1)} className="p-1 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 rounded text-gray-600 dark:text-gray-300"><ArrowDown size={14}/></button>
+                        <button onClick={() => removeBlock(index)} className="p-1 bg-red-100 hover:bg-red-200 dark:bg-red-900/30 dark:hover:bg-red-900/50 rounded text-red-600 dark:text-red-400"><Trash2 size={14}/></button>
+                     </div>
+                   </div>
+                 );
+               }
+
+               // Render Image Blocks
+               const imgState = imageQueue[block.id];
+               return (
+                 <div key={block.id} className="relative group my-8">
+                    <div className="w-full bg-gray-100 dark:bg-gray-800 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 min-h-[300px] flex items-center justify-center relative">
+                       {imgState?.status === 'pending' || imgState?.status === 'generating' ? (
+                          <div className="flex flex-col items-center text-gray-500">
+                             <Loader2 size={32} className="animate-spin text-blue-500 mb-2" />
+                             <span className="text-sm font-medium">Membuat gambar AI... [IMAGE]</span>
+                             <span className="text-xs max-w-sm text-center mt-2 opacity-50">{imgState.prompt}</span>
+                          </div>
+                       ) : imgState?.status === 'error' ? (
+                          <div className="flex flex-col items-center text-red-500 p-6 text-center">
+                             <AlertTriangle size={32} className="mb-2" />
+                             <span className="text-sm font-bold mb-2">Gagal menghasilkan gambar</span>
+                             <button onClick={() => retryImage(block.id, imgState.prompt)} className="px-4 py-2 bg-red-100 dark:bg-red-900/30 rounded-lg text-sm font-medium hover:bg-red-200 flex items-center gap-2">
+                               <RefreshCw size={14} /> Coba Lagi
+                             </button>
+                          </div>
+                       ) : imgState?.status === 'success' ? (
+                          <img src={imgState.base64} alt={imgState.alt} className="w-full h-auto object-cover" />
+                       ) : null}
+                    </div>
+                    
+                    {/* Image Controls */}
+                    <div className="absolute top-4 right-4 opacity-0 group-hover:opacity-100 flex gap-2 transition-opacity bg-black/50 backdrop-blur-sm p-2 rounded-xl">
+                        <button onClick={() => retryImage(block.id, imgState.prompt)} className="p-2 bg-white/20 hover:bg-white/40 rounded-lg text-white tooltip-trigger" title="Regenerate">
+                           <RefreshCw size={16}/>
+                        </button>
+                        <button onClick={() => removeBlock(index)} className="p-2 bg-red-500/80 hover:bg-red-600 rounded-lg text-white tooltip-trigger" title="Hapus">
+                           <Trash2 size={16}/>
+                        </button>
+                    </div>
+                 </div>
+               );
+             })}
+          </div>
+        </div>
+
+        {/* Sidebar Tools */}
+        <div className="w-full md:w-80 flex flex-col gap-4">
+           {/* SEO Info */}
+           <div className="bg-white dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 p-5 space-y-4">
+              <h3 className="font-bold text-gray-800 dark:text-gray-200 flex items-center gap-2 border-b border-gray-100 dark:border-gray-800 pb-2">
+                <CheckCircle size={18} className="text-green-500"/> SEO Data
+              </h3>
+              <div className="space-y-3">
+                 <div>
+                   <label className="text-xs text-gray-500 uppercase font-bold tracking-wider">Slug URL</label>
+                   <p className="text-sm text-gray-800 dark:text-gray-300 font-mono bg-gray-50 dark:bg-gray-800 p-2 rounded truncate">{articleData.seo.slug}</p>
+                 </div>
+                 <div>
+                   <label className="text-xs text-gray-500 uppercase font-bold tracking-wider">Focus Keyword</label>
+                   <p className="text-sm text-blue-600 dark:text-blue-400 font-medium bg-blue-50 dark:bg-blue-900/20 p-2 rounded inline-block">{articleData.seo.focusKeyword}</p>
+                 </div>
+                 <div>
+                   <label className="text-xs text-gray-500 uppercase font-bold tracking-wider">Meta Description</label>
+                   <p className="text-xs text-gray-700 dark:text-gray-400 leading-snug">{articleData.seo.metaDescription}</p>
+                 </div>
+              </div>
+           </div>
+
+           {/* Actions */}
+           <div className="bg-white dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 p-5 space-y-4 flex-1">
+              <h3 className="font-bold text-gray-800 dark:text-gray-200 mb-2">Ekspor & Salin</h3>
+              
+              <div className="grid grid-cols-2 gap-2">
+                <button onClick={() => handleCopy('text')} className="flex items-center justify-center gap-2 px-3 py-2 text-sm bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg transition-colors">
+                  <Copy size={16}/> TXT
+                </button>
+                <button onClick={() => handleCopy('html')} className="flex items-center justify-center gap-2 px-3 py-2 text-sm bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg transition-colors">
+                  <Copy size={16}/> HTML
+                </button>
+                <button onClick={() => handleCopy('markdown')} className="flex items-center justify-center gap-2 px-3 py-2 text-sm bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg transition-colors col-span-2">
+                  <Copy size={16}/> Markdown
+                </button>
+              </div>
+
+              <div className="border-t border-gray-100 dark:border-gray-800 my-2 pt-2"></div>
+
+              <div className="space-y-2">
+                 <button onClick={() => handleDownload('html')} className="w-full flex items-center justify-between px-4 py-2 bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-400 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors">
+                    <span className="font-medium text-sm">Download HTML</span>
+                    <Download size={16}/>
+                 </button>
+                 <button onClick={() => handleDownload('markdown')} className="w-full flex items-center justify-between px-4 py-2 bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-400 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors">
+                    <span className="font-medium text-sm">Download Markdown</span>
+                    <Download size={16}/>
+                 </button>
+                 <button onClick={() => handleDownload('text')} className="w-full flex items-center justify-between px-4 py-2 bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-400 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors">
+                    <span className="font-medium text-sm">Download Text</span>
+                    <Download size={16}/>
+                 </button>
+              </div>
+           </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderGallery = () => (
+    <div className="space-y-6 animate-fade-in">
+      <div className="flex justify-between items-end">
+        <div>
+          <h1 className="text-3xl font-bold text-gray-900 dark:text-white mb-2">Image Manager</h1>
+          <p className="text-gray-500 dark:text-gray-400">Galeri gambar AI yang telah Anda hasilkan.</p>
+        </div>
+      </div>
+
+      {gallery.length === 0 ? (
+         <div className="py-20 text-center text-gray-500 border-2 border-dashed border-gray-200 dark:border-gray-700 rounded-2xl">
+            <ImageIcon size={48} className="mx-auto mb-4 opacity-20" />
+            <p>Galeri masih kosong.</p>
+         </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+          {gallery.map((img, i) => (
+            <div key={i} className="bg-white dark:bg-gray-800 rounded-2xl border border-gray-200 dark:border-gray-700 overflow-hidden group shadow-sm hover:shadow-md transition-all">
+              <div className="aspect-square relative overflow-hidden bg-gray-100 dark:bg-gray-900">
+                <img src={img.url} alt="Gallery item" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
+                <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-3">
+                   <a href={img.url} download={`denyverse-ai-${generateId()}.png`} className="p-3 bg-white text-gray-900 rounded-full hover:bg-blue-50 tooltip-trigger" title="Download">
+                      <Download size={20} />
+                   </a>
+                   <button onClick={() => {
+                     document.execCommand('copy');
+                     const textArea = document.createElement("textarea");
+                     textArea.value = img.prompt;
+                     document.body.appendChild(textArea);
+                     textArea.select();
+                     document.execCommand('copy');
+                     document.body.removeChild(textArea);
+                     alert('Prompt disalin!');
+                   }} className="p-3 bg-white text-gray-900 rounded-full hover:bg-blue-50 tooltip-trigger" title="Copy Prompt">
+                      <Copy size={20} />
+                   </button>
+                   <button onClick={() => setGallery(gallery.filter(g => g.id !== img.id))} className="p-3 bg-red-500 text-white rounded-full hover:bg-red-600 tooltip-trigger" title="Hapus">
+                      <Trash2 size={20} />
+                   </button>
+                </div>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-gray-500 mb-1">{img.date}</p>
+                <p className="text-sm text-gray-800 dark:text-gray-200 line-clamp-2" title={img.prompt}>{img.prompt}</p>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className={`flex h-screen bg-gray-50 dark:bg-[#0a0f1c] text-gray-900 dark:text-gray-100 overflow-hidden font-sans ${darkMode ? 'dark' : ''}`}>
+      {/* Mobile Overlay */}
+      {isSidebarOpen && (
+        <div className="fixed inset-0 bg-black/50 z-40 md:hidden" onClick={() => setIsSidebarOpen(false)} />
+      )}
+
+      {renderSidebar()}
+
+      <main className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
+        {/* Top Header Mobile */}
+        <header className="md:hidden flex items-center justify-between p-4 bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 z-30">
+          <div className="flex items-center gap-2">
+             <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center">
+               <Type className="text-white w-5 h-5" />
+             </div>
+             <span className="font-bold text-lg dark:text-white">DenyVerse AI</span>
+          </div>
+          <button onClick={() => setIsSidebarOpen(true)} className="text-gray-600 dark:text-gray-300">
+            <Menu size={24} />
+          </button>
+        </header>
+
+        {/* Main Content Area */}
+        <div className="flex-1 overflow-y-auto p-4 md:p-8 custom-scrollbar">
+          {activeTab === 'dashboard' && renderDashboard()}
+          {activeTab === 'generator' && renderGenerator()}
+          {activeTab === 'editor' && renderEditor()}
+          {activeTab === 'gallery' && renderGallery()}
+        </div>
+      </main>
+
+      {/* Global Styles */}
+      <style dangerouslySetInnerHTML={{__html: `
+        .custom-scrollbar::-webkit-scrollbar { width: 8px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+        .dark .custom-scrollbar::-webkit-scrollbar-thumb { background: #334155; }
+        .animate-fade-in { animation: fadeIn 0.4s ease-out forwards; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+      `}} />
+    </div>
+  );
+}
+
